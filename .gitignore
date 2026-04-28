@@ -1,0 +1,13 @@
+# model & biometric data — do not commit
+face_model.pkl
+known_faces/
+screenshots/
+
+# empty placeholder
+testcude.py
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
