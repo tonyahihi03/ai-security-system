@@ -6,6 +6,12 @@ from PIL import Image
 from facenet_pytorch import MTCNN, InceptionResnetV1
 from collections import defaultdict
 
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    print("pillow-heif not found — HEIC files will be skipped. Run: pip install pillow-heif")
+
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f"Using: {device}")
 
@@ -61,12 +67,14 @@ for person_name in sorted(os.listdir("known_faces")):
     folder = os.path.join("known_faces", person_name)
     if not os.path.isdir(folder):
         continue
-    photos = [f for f in os.listdir(folder) if f.lower().endswith(('.jpg', '.jpeg', '.png'))]
+    photos = [f for f in os.listdir(folder) if f.lower().endswith(('.jpg', '.jpeg', '.png', '.heic', '.heif'))]
     print(f"\nTraining '{person_name}': {len(photos)} photos")
     ok = 0
     for photo in photos:
         try:
-            img = cv2.imread(os.path.join(folder, photo))
+            # PIL handles HEIC; convert to BGR numpy for OpenCV
+            pil_img = Image.open(os.path.join(folder, photo)).convert('RGB')
+            img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
             if img is None:
                 continue
             crop = extract_face(img)
@@ -95,6 +103,10 @@ for name, embs in person_embs.items():
     print(f"Centroid '{name}': built from {len(embs)} samples")
 
 with open("face_model.pkl", "wb") as f:
-    pickle.dump({"centroids": centroids, "names": names}, f)
+    pickle.dump({
+        "centroids": centroids,
+        "names": names,
+        "gallery": dict(person_embs),   # all individual embeddings for nearest-neighbor matching
+    }, f)
 
-print(f"\nDone! Saved centroids for {len(names)} person(s): {names}")
+print(f"\nDone! Saved {len(names)} person(s): {names}")

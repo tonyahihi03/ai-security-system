@@ -1,12 +1,11 @@
 import torch
 import torch.nn.functional as F
-import cv2, os, winsound, pickle, threading, queue
+import cv2, os, winsound, pickle, threading, queue, time
 import numpy as np
 from PIL import Image
 from facenet_pytorch import MTCNN, InceptionResnetV1
-import mediapipe as mp
 from datetime import datetime
-from collections import defaultdict
+from collections import defaultdict, deque
 
 # --- setup ---
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -22,31 +21,45 @@ mtcnn = MTCNN(
 model = InceptionResnetV1(pretrained='vggface2').eval().to(device)
 model = model.half()
 
-mp_pose = mp.solutions.pose
-mp_draw = mp.solutions.drawing_utils
-pose = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5, model_complexity=0)
-
 with open("face_model.pkl", "rb") as f:
     data = pickle.load(f)
 
-if "centroids" in data:
-    known_centroids = data["centroids"]
-    known_names = data["names"]
+# Build normalized gallery tensors for fast batch matching
+# gallery_tensors: {name: (N, 512) normalized tensor}
+gallery_tensors = {}
+
+if "gallery" in data:
+    for name, embs in data["gallery"].items():
+        stack = torch.cat(
+            [e.float() if e.dim() == 2 else e.float().unsqueeze(0) for e in embs], dim=0
+        )
+        gallery_tensors[name] = F.normalize(stack, dim=1)
+elif "centroids" in data:
+    # legacy: centroid only — treat as single-entry gallery
+    for centroid, name in zip(data["centroids"], data["names"]):
+        c = centroid.float()
+        if c.dim() == 1:
+            c = c.unsqueeze(0)
+        gallery_tensors[name] = F.normalize(c, dim=1)
 else:
-    print("legacy fmt: converting...")
+    # oldest legacy format
     person_embs = defaultdict(list)
     for emb, name in zip(data["embeddings"], data["names"]):
         person_embs[name].append(emb.float())
-    known_centroids, known_names = [], []
     for name, embs in person_embs.items():
         stack = torch.cat(embs, dim=0)
-        centroid = F.normalize(stack.mean(dim=0, keepdim=True), dim=1)
-        known_centroids.append(centroid)
-        known_names.append(name)
+        gallery_tensors[name] = F.normalize(stack, dim=1)
 
-print(f"persons: {known_names}")
+print(f"persons: {list(gallery_tensors.keys())}")
 
 # --- helpers ---
+MATCH_THRESHOLD = 0.50   # cosine sim; lower = more lenient
+MIN_FACE_PX     = 70     # ignore faces smaller than this (pixels)
+MTCNN_CONF      = 0.92   # min MTCNN detection confidence
+STATUS_BUF_N    = 15     # rolling window for status smoothing
+ALERT_RATIO     = 0.60   # fraction of window that must be ALERT to trigger
+BEEP_COOLDOWN   = 10.0   # min seconds between beeps
+
 def preprocess_face(face_bgr):
     face_rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
     pil = Image.fromarray(face_rgb).resize((160, 160))
@@ -55,35 +68,18 @@ def preprocess_face(face_bgr):
     return t.unsqueeze(0).to(device).half()
 
 def find_match(embedding):
+    """Nearest-neighbor match across all stored embeddings (handles angle variation)."""
     best_sim, best_name = -1.0, "UNKNOWN"
-    emb_n = F.normalize(embedding.cpu().float(), dim=1)
-    for centroid, name in zip(known_centroids, known_names):
-        c = centroid.float()
-        if c.dim() == 1:
-            c = c.unsqueeze(0)
-        sim = F.cosine_similarity(emb_n, F.normalize(c, dim=1)).item()
+    emb_n = F.normalize(embedding.cpu().float(), dim=1)  # (1, 512)
+    for name, gt in gallery_tensors.items():             # gt: (N, 512)
+        sims = F.cosine_similarity(emb_n.expand(gt.shape[0], -1), gt, dim=1)
+        sim = sims.max().item()
         if sim > best_sim:
             best_sim, best_name = sim, name
-    if best_sim < 0.70:
+    if best_sim < MATCH_THRESHOLD:
+        print(f"unknown sim={best_sim:.3f} ({best_name})")
         return "UNKNOWN", best_sim
     return best_name, best_sim
-
-def detect_activity(lm):
-    pts = lm.landmark
-    ls = pts[mp_pose.PoseLandmark.LEFT_SHOULDER]
-    rs = pts[mp_pose.PoseLandmark.RIGHT_SHOULDER]
-    lw = pts[mp_pose.PoseLandmark.LEFT_WRIST]
-    rw = pts[mp_pose.PoseLandmark.RIGHT_WRIST]
-    lh = pts[mp_pose.PoseLandmark.LEFT_HIP]
-    ns = pts[mp_pose.PoseLandmark.NOSE]
-    shoulder_y = (ls.y + rs.y) / 2
-    if (lw.y + rw.y) / 2 < shoulder_y - 0.1:
-        return "SUS: hands up"
-    if abs(lh.y - ns.y) < 0.3:
-        return "SUS: crouching"
-    if abs(ls.y - rs.y) > 0.1:
-        return "WARN: running"
-    return "standing"
 
 def save_screenshot(frame, reason):
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -91,13 +87,10 @@ def save_screenshot(frame, reason):
     cv2.imwrite(fn, frame)
     print(f"saved: {fn}")
 
-def send_alert(status):
+def send_alert():
     def _beep():
-        if status == "A":
-            for _ in range(3):
-                winsound.Beep(1000, 300)
-        elif status == "W":
-            winsound.Beep(600, 300)
+        for _ in range(3):
+            winsound.Beep(1000, 300)
     threading.Thread(target=_beep, daemon=True).start()
 
 # --- worker ---
@@ -105,7 +98,7 @@ class InferenceWorker:
     def __init__(self):
         self._q = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
-        self._result = {"faces": [], "activity": "no body", "pose_lm": None, "status": "S"}
+        self._result = {"faces": [], "status": "S"}
         threading.Thread(target=self._loop, daemon=True).start()
 
     def submit(self, frame):
@@ -135,20 +128,21 @@ class InferenceWorker:
 
     def _process(self, frame):
         h, w = frame.shape[:2]
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb)
+        pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
         faces = []
         try:
             boxes, probs = mtcnn.detect(pil_img)
             if boxes is not None:
                 for box, prob in zip(boxes, probs):
-                    if prob is None or prob < 0.85:
+                    if prob is None or prob < MTCNN_CONF:
                         continue
                     x1 = max(0, int(box[0]))
                     y1 = max(0, int(box[1]))
                     x2 = min(w, int(box[2]))
                     y2 = min(h, int(box[3]))
+                    if (x2 - x1) < MIN_FACE_PX or (y2 - y1) < MIN_FACE_PX:
+                        continue
                     crop = frame[y1:y2, x1:x2]
                     if crop.size == 0:
                         continue
@@ -159,40 +153,12 @@ class InferenceWorker:
                         name, conf = find_match(emb)
                     except Exception:
                         name, conf = "UNKNOWN", 0.0
-                    faces.append({"box": (x1, y1, x2, y2), "name": name, "conf": conf, "activity": "standing"})
+                    faces.append({"box": (x1, y1, x2, y2), "name": name, "conf": conf})
         except Exception:
             pass
 
-        pose_lm = None
-        activity = "no body"
-        pr = pose.process(rgb)
-        if pr.pose_landmarks:
-            pose_lm = pr.pose_landmarks
-            activity = detect_activity(pose_lm)
-            if faces:
-                ns = pose_lm.landmark[mp_pose.PoseLandmark.NOSE]
-                nx, ny = ns.x * w, ns.y * h
-                closest = min(
-                    range(len(faces)),
-                    key=lambda i: (
-                        ((faces[i]["box"][0] + faces[i]["box"][2]) / 2 - nx) ** 2 +
-                        ((faces[i]["box"][1] + faces[i]["box"][3]) / 2 - ny) ** 2
-                    ),
-                )
-                faces[closest]["activity"] = activity
-
-        intruder   = any(f["name"] == "UNKNOWN" for f in faces)
-        suspicious = any("SUS:" in f["activity"] for f in faces)
-        warning    = any("WARN:" in f["activity"] for f in faces)
-
-        if intruder or suspicious:
-            status = "A"
-        elif warning:
-            status = "W"
-        else:
-            status = "S"
-
-        return {"faces": faces, "activity": activity, "pose_lm": pose_lm, "status": status}
+        status = "A" if any(f["name"] == "UNKNOWN" for f in faces) else "S"
+        return {"faces": faces, "status": status}
 
 
 # --- main ---
@@ -205,6 +171,8 @@ worker = InferenceWorker()
 last_status = "S"
 screenshot_cooldown = 0
 prev_tick = cv2.getTickCount()
+status_buf = deque(maxlen=STATUS_BUF_N)
+last_beep_time = 0.0
 
 while True:
     ret, frame = cap.read()
@@ -220,13 +188,18 @@ while True:
     worker.submit(frame)
     r = worker.get()
 
-    if r["status"] != last_status:
-        send_alert(r["status"])
-        last_status = r["status"]
+    status_buf.append(r["status"])
+    smooth = "A" if status_buf.count("A") / len(status_buf) >= ALERT_RATIO else "S"
 
-    if r["status"] == "A" and screenshot_cooldown == 0:
-        intruder = any(f["name"] == "UNKNOWN" for f in r["faces"])
-        save_screenshot(frame, "INTRUDER" if intruder else "SUSPICIOUS")
+    now = time.time()
+    if smooth != last_status:
+        if smooth == "A" and (now - last_beep_time) >= BEEP_COOLDOWN:
+            send_alert()
+            last_beep_time = now
+        last_status = smooth
+
+    if smooth == "A" and screenshot_cooldown == 0:
+        save_screenshot(frame, "INTRUDER")
         screenshot_cooldown = 150
 
     for fd in r["faces"]:
@@ -237,21 +210,12 @@ while True:
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.rectangle(frame, (x1, y1 - 32), (x2, y1), color, -1)
         cv2.putText(frame, label, (x1 + 4, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-        act = fd["activity"]
-        if act not in ("standing", "no body"):
-            act_color = (0, 0, 255) if "SUS:" in act else (0, 165, 255)
-            cv2.rectangle(frame, (x1, y2), (x2, y2 + 24), act_color, -1)
-            cv2.putText(frame, act, (x1 + 4, y2 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
-    if r["pose_lm"]:
-        mp_draw.draw_landmarks(frame, r["pose_lm"], mp_pose.POSE_CONNECTIONS)
-
-    sc = (0, 0, 255) if r["status"] == "A" else (0, 165, 255) if r["status"] == "W" else (0, 255, 0)
-    st = "ALERT" if r["status"] == "A" else "WARN" if r["status"] == "W" else "SAFE"
-    cv2.putText(frame, f"FPS: {fps:.1f}",         (10, 28),  cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    cv2.putText(frame, f"ppl: {len(r['faces'])}", (10, 55),  cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-    cv2.putText(frame, f"status: {st}",           (10, 82),  cv2.FONT_HERSHEY_SIMPLEX, 0.7, sc, 2)
-    cv2.putText(frame, f"act: {r['activity']}",   (10, 109), cv2.FONT_HERSHEY_SIMPLEX, 0.6, sc, 2)
+    sc = (0, 0, 255) if smooth == "A" else (0, 255, 0)
+    st = "ALERT" if smooth == "A" else "SAFE"
+    cv2.putText(frame, f"FPS: {fps:.1f}",         (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+    cv2.putText(frame, f"ppl: {len(r['faces'])}", (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    cv2.putText(frame, f"status: {st}",           (10, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.7, sc, 2)
 
     cv2.imshow("Security System", frame)
     if cv2.waitKey(1) & 0xFF == ord('q'):

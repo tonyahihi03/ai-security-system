@@ -1,14 +1,15 @@
 # AI Security System
 
-Real-time surveillance system using deep learning for multi-person face recognition and suspicious activity detection.
+Real-time surveillance system using deep learning for multi-person face recognition.
 
 ## Features
 
-- **Multi-person face recognition** — MTCNN detects all faces in a frame simultaneously; FaceNet (InceptionResnetV1 / VGGFace2) generates embeddings matched via cosine similarity
-- **Activity detection** — MediaPipe Pose classifies body posture: hands raised, crouching, running
+- **Multi-person face recognition** — MTCNN detects all faces simultaneously; FaceNet (InceptionResnetV1 / VGGFace2) generates embeddings matched via nearest-neighbor gallery search
+- **Angle-robust recognition** — gallery stores embeddings from frontal, left, and right captures so side-profile views are handled correctly
 - **Threaded inference** — background worker processes every frame so the display loop never blocks
-- **Hardware alerts** — Arduino-controlled buzzer + LED indicators respond to ALERT / WARN / SAFE states
-- **Auto screenshot** — saves timestamped captures on intruder or suspicious activity detection
+- **Temporal smoothing** — requires consistent detection over a rolling window before triggering an alert, eliminating single-frame false positives
+- **Hardware alerts** — Arduino-controlled buzzer + LED indicators respond to ALERT / SAFE states
+- **Auto screenshot** — saves timestamped captures on intruder detection
 
 ## Tech Stack
 
@@ -16,7 +17,6 @@ Real-time surveillance system using deep learning for multi-person face recognit
 |---|---|
 | Face detection | MTCNN (facenet-pytorch) |
 | Face recognition | InceptionResnetV1, VGGFace2, cosine similarity |
-| Pose estimation | MediaPipe Pose |
 | Deep learning | PyTorch, CUDA |
 | Vision | OpenCV |
 | Hardware | Arduino (C), serial communication |
@@ -28,7 +28,7 @@ Real-time surveillance system using deep learning for multi-person face recognit
 security_project/
 ├── security.py        # main loop — detection, recognition, alerts
 ├── train_faces.py     # build face database from collected photos
-├── collect_faces.py   # enroll a new person (auto or manual capture)
+├── collect_faces.py   # enroll a new person (guided 3-angle capture)
 ├── buzzer_LED/        # Arduino firmware for physical alert indicators
 └── known_faces/       # training photos (not tracked in git)
 ```
@@ -36,15 +36,16 @@ security_project/
 ## Setup
 
 ```bash
-pip install torch torchvision facenet-pytorch mediapipe opencv-python pillow
+pip install torch torchvision facenet-pytorch opencv-python pillow pillow-heif
 ```
 
 ### Enroll an authorized person
 
 ```bash
 python collect_faces.py <name>
-# SPACE = manual capture | A = toggle auto-capture | Q = quit
 ```
+
+Guided capture across 3 phases — face forward, turn left, turn right — so recognition stays accurate at different angles. Press `A` for auto-capture, `SPACE` for manual, `Q` to quit.
 
 ### Train the face model
 
@@ -62,17 +63,16 @@ Press `Q` to quit.
 
 ## How It Works
 
-1. **Enrollment** — `collect_faces.py` captures 75 photos; `train_faces.py` extracts FaceNet embeddings and computes a per-person centroid vector stored in `face_model.pkl`
-2. **Detection** — MTCNN locates all faces each frame; each crop is embedded and matched against stored centroids (threshold: cosine sim ≥ 0.70)
-3. **Activity** — MediaPipe Pose estimates body landmarks; the detected pose is assigned to the nearest face by nose-to-center proximity
-4. **Alerts** — status escalates to ALERT on unknown face or suspicious posture, WARN on running; Arduino receives serial command and triggers buzzer/LED accordingly
+1. **Enrollment** — `collect_faces.py` collects 90 photos across 3 angle phases; `train_faces.py` extracts FaceNet embeddings and saves a per-person gallery to `face_model.pkl`
+2. **Detection** — MTCNN locates all faces each frame; each crop is embedded and matched against the full gallery using nearest-neighbor cosine similarity
+3. **Smoothing** — raw per-frame status feeds a rolling buffer; ALERT only fires when 60%+ of the last 15 frames agree, preventing flicker
+4. **Alerts** — unknown face triggers ALERT; Arduino buzzer fires with a 10-second cooldown between beeps
 
-## Status Labels
+## On-screen Labels
 
 | Label | Meaning |
 |---|---|
 | `OK: <name>` | recognized person |
 | `INTRUDER` | unrecognized face |
-| `SUS: hands up` | hands raised above shoulders |
-| `SUS: crouching` | crouching posture detected |
-| `WARN: running` | asymmetrical shoulder tilt |
+| `ALERT` | intruder confirmed (smoothed) |
+| `SAFE` | all faces recognized |
